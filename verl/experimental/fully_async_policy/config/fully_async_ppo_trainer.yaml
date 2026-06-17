@@ -28,6 +28,15 @@ async_training:
   # whether to use trainer do_validate
   use_trainer_do_validate: False
 
+  # Retain rollout samples after training (round-robin reuse from ReplayBuffer)
+  use_replay_buffer: False
+
+  # Replay buffer capacity (prompt-level samples). Rollouter evicts oldest on overflow.
+  replay_buffer_max_size: 4096
+
+  # Seconds to sleep when the buffer has fewer than required samples
+  buffer_wait_interval_sec: 0.05
+
 # Rollout config
 rollout:
 

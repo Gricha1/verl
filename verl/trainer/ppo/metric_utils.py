@@ -86,6 +86,55 @@ def _compute_response_info(batch: DataProto) -> dict[str, Any]:
     )
 
 
+def _compute_response_length_long_tail_metrics(
+    response_length: torch.Tensor,
+    non_aborted_mask: torch.Tensor,
+    uids: Any | None = None,
+) -> dict[str, float]:
+    """Long-tail rollout stats from per-sample response token counts."""
+    lengths = response_length[non_aborted_mask].float()
+    if lengths.numel() == 0:
+        return {
+            "response_length/p95": float("nan"),
+            "response_length/std": float("nan"),
+            "response_length/max_over_mean": float("nan"),
+            "response_length/cv": float("nan"),
+            "response_length/slow_fraction": float("nan"),
+            "response_length/per_prompt_max_mean": float("nan"),
+            "response_length/per_prompt_spread_mean": float("nan"),
+        }
+
+    mean_len = torch.mean(lengths)
+    std_len = torch.std(lengths, unbiased=False)
+    p90 = torch.quantile(lengths, 0.9)
+    max_len = torch.max(lengths)
+    slow_fraction = torch.mean((lengths > p90).float())
+
+    metrics = {
+        "response_length/p95": torch.quantile(lengths, 0.95).detach().item(),
+        "response_length/std": std_len.detach().item(),
+        "response_length/max_over_mean": (max_len / mean_len.clamp(min=1.0)).detach().item(),
+        "response_length/cv": (std_len / mean_len.clamp(min=1.0)).detach().item(),
+        "response_length/slow_fraction": slow_fraction.detach().item(),
+        "response_length/per_prompt_max_mean": float("nan"),
+        "response_length/per_prompt_spread_mean": float("nan"),
+    }
+
+    if uids is not None:
+        groups: dict[Any, list[float]] = defaultdict(list)
+        for idx, uid in enumerate(uids):
+            if non_aborted_mask[idx]:
+                groups[uid].append(response_length[idx].item())
+        if groups:
+            per_prompt_max = [max(v) for v in groups.values()]
+            per_prompt_spread = [max(v) - min(v) for v in groups.values() if len(v) > 1]
+            metrics["response_length/per_prompt_max_mean"] = float(np.mean(per_prompt_max))
+            if per_prompt_spread:
+                metrics["response_length/per_prompt_spread_mean"] = float(np.mean(per_prompt_spread))
+
+    return metrics
+
+
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.
@@ -106,7 +155,8 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
             - critic/returns/mean, max, min: Statistics about returns
             - critic/values/mean, max, min: Statistics about critic values (if use_critic=True)
             - critic/vf_explained_var: Explained variance of the value function (if use_critic=True)
-            - response_length/mean, max, min, clip_ratio: Statistics about response lengths
+            - response_length/mean, max, min, clip_ratio, p95, std, cv, slow_fraction: Response length stats
+            - response_length/per_prompt_max_mean: mean of max response length per prompt (GRPO groups)
             - prompt_length/mean, max, min, clip_ratio: Statistics about prompt lengths
             - num_turns/mean, max, min: Statistics about the number of multi-turn conversations
     """
@@ -251,6 +301,15 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         "prompt_length/min": torch.min(prompt_length).detach().item(),
         "prompt_length/clip_ratio": torch.mean(torch.eq(prompt_length, max_prompt_length).float()).detach().item(),
     }
+
+    uids = batch.non_tensor_batch.get("uid")
+    metrics.update(
+        _compute_response_length_long_tail_metrics(
+            response_length=response_length,
+            non_aborted_mask=non_aborted_mask,
+            uids=uids,
+        )
+    )
 
     # multi-turn conversation
     if "__num_turns__" in batch.non_tensor_batch:

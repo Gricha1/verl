@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 import os
 import time
@@ -147,6 +148,9 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # required_samples use ppo_mini_batch_size*require_batches as the minimum number of samples.
         self.require_batches = config.async_training.require_batches
         self.required_samples = config.actor_rollout_ref.actor.ppo_mini_batch_size * self.require_batches
+        self.use_replay_buffer = config.async_training.get("use_replay_buffer", False)
+        self.buffer_wait_interval_sec = float(config.async_training.get("buffer_wait_interval_sec", 0.05))
+        self._last_buffer_stats: dict[str, Any] = {}
         total_gpus = (
             config.trainer.nnodes * config.trainer.n_gpus_per_node
             + config.rollout.nnodes * config.rollout.n_gpus_per_node
@@ -229,24 +233,20 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         return self.actor_wg
 
     async def _get_samples_from_queue(self) -> tuple[None, None] | tuple[int, Any]:
-        """
-        Get samples from message queue and compose gen_batch_output
-        Uses a loop to continuously collect samples until enough are gathered
+        if self.use_replay_buffer:
+            return await self._get_samples_from_replay_buffer()
+        return await self._get_samples_from_message_queue()
 
-        Returns:
-            tuple: (epoch, batch_dict, gen_batch_output)
-        """
+    async def _get_samples_from_message_queue(self) -> tuple[None, None] | tuple[int, Any]:
         print(
             f"[FullyAsyncTrainer] Requesting {self.required_samples} samples from queue",
             flush=True,
         )
 
-        # Collect samples using a simple loop calling get_sample
         consumer_start = time.time()
         queue_samples = []
         queue_len = 0
         while len(queue_samples) < self.required_samples:
-            # Get a single sample and wait until there is a sample or None is received
             sample, queue_len = self.message_queue_client.get_sample_sync()
 
             if sample is None:
@@ -264,6 +264,38 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                     f"mq_len: {queue_len}"
                 )
 
+        return self._finalize_sample_collection(queue_samples, consumer_start, queue_len)
+
+    async def _get_samples_from_replay_buffer(self) -> tuple[None, None] | tuple[int, Any]:
+        print(
+            f"[FullyAsyncTrainer] Sampling {self.required_samples} prompts from replay buffer (non-destructive)",
+            flush=True,
+        )
+
+        consumer_start = time.time()
+        queue_samples: list[Any] = []
+        buffer_stats: dict[str, Any] = {}
+        while len(queue_samples) < self.required_samples:
+            batch, buffer_stats = self.message_queue_client.sample_batch_sync(self.required_samples)
+            if len(batch) >= self.required_samples:
+                queue_samples = batch[: self.required_samples]
+                break
+
+            if not buffer_stats.get("running", True) and buffer_stats.get("buffer_size", 0) == 0:
+                print("[FullyAsyncTrainer] Replay buffer shutdown with no samples left")
+                break
+
+            await asyncio.sleep(self.buffer_wait_interval_sec)
+
+        queue_len = buffer_stats.get("buffer_size", 0)
+        result = self._finalize_sample_collection(queue_samples, consumer_start, queue_len)
+        if result[0] is not None:
+            self._last_buffer_stats = buffer_stats
+        return result
+
+    def _finalize_sample_collection(
+        self, queue_samples: list[Any], consumer_start: float, queue_len: int
+    ) -> tuple[None, None] | tuple[int, Any]:
         consumer_end = time.time()
 
         if not queue_samples or len(queue_samples) < self.required_samples:
@@ -278,13 +310,16 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         )
 
         queue_samples = [ray.cloudpickle.loads(x) for x in queue_samples]
-        # Assemble batch - now working directly with RolloutSample objects
         if self.config.trainer.balance_batch:
             batch = assemble_batch_from_rollout_samples(queue_samples, self.tokenizer, self.config, self._balance_batch)
         else:
             batch = assemble_batch_from_rollout_samples(queue_samples, self.tokenizer, self.config, None)
 
         batch.meta_info["fully_async/total_wait_time"] = total_wait_time
+        if self.use_replay_buffer and hasattr(self, "_last_buffer_stats"):
+            for key, value in self._last_buffer_stats.items():
+                if key.startswith("replay/"):
+                    batch.meta_info[key] = value
         return 0, batch
 
     def _create_actor_rollout_classes(self):
@@ -802,7 +837,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         Collect metrics from samples
         """
         if hasattr(batch, "meta_info") and batch.meta_info:
-            trajectory_param_versions = batch.meta_info["trajectory_param_versions"]
+            trajectory_param_versions = batch.meta_info.get("trajectory_param_versions", [])
             stale_traj_count = sum(1 for v in trajectory_param_versions if self.current_param_version - v >= 1)
             self.stale_trajectory_processed += stale_traj_count
             metrics.update(
@@ -812,5 +847,5 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                 }
             )
             for key, value in batch.meta_info.items():
-                if key.startswith("fully_async") or key.startswith("timing_s"):
+                if key.startswith("fully_async") or key.startswith("timing_s") or key.startswith("replay/"):
                     metrics[key] = value

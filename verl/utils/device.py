@@ -43,8 +43,21 @@ def is_torch_npu_available(check_device=True) -> bool:
         return False
 
 
-is_cuda_available = torch.cuda.is_available()
-is_npu_available = is_torch_npu_available()
+class _LazyBool:
+    """Deferred bool — safe when module is imported before Ray sets CUDA_VISIBLE_DEVICES."""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __bool__(self):
+        return self._fn()
+
+    def __repr__(self):
+        return repr(bool(self))
+
+
+is_cuda_available = _LazyBool(torch.cuda.is_available)
+is_npu_available = _LazyBool(lambda: is_torch_npu_available())
 
 
 def get_resource_name() -> str:

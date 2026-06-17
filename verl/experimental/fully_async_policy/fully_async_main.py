@@ -25,6 +25,7 @@ from omegaconf import OmegaConf
 from verl.experimental.fully_async_policy.fully_async_rollouter import FullyAsyncRollouter
 from verl.experimental.fully_async_policy.fully_async_trainer import FullyAsyncTrainer
 from verl.experimental.fully_async_policy.message_queue import MessageQueue, MessageQueueClient
+from verl.experimental.fully_async_policy.replay_buffer import ReplayBuffer, ReplayBufferClient
 from verl.experimental.separation.utils import create_resource_pool_manager, create_role_worker_mapping
 from verl.trainer.ppo.utils import Role
 from verl.utils.device import auto_set_device
@@ -89,11 +90,17 @@ class FullyAsyncTaskRunner:
         print(f"total_train_steps {total_train_steps}")
         ray.get(self.components["trainer"].set_total_train_steps.remote(total_train_steps))
 
-        # max_queue_size
+        # max_queue_size / replay buffer
         max_queue_size = ray.get(self.components["rollouter"].get_max_queue_size.remote())
-        print(f"[ASYNC MAIN] Creating MessageQueue... max_queue_size {max_queue_size}")
-        message_queue = MessageQueue.remote(config, max_queue_size)
-        message_queue_client = MessageQueueClient(message_queue)
+        use_replay_buffer = config.async_training.get("use_replay_buffer", False)
+        if use_replay_buffer:
+            print(f"[ASYNC MAIN] Creating ReplayBuffer... max_buffer_size {max_queue_size}")
+            message_queue = ReplayBuffer.remote(config, max_queue_size)
+            message_queue_client = ReplayBufferClient(message_queue)
+        else:
+            print(f"[ASYNC MAIN] Creating MessageQueue... max_queue_size {max_queue_size}")
+            message_queue = MessageQueue.remote(config, max_queue_size)
+            message_queue_client = MessageQueueClient(message_queue)
         self.components["message_queue"] = message_queue
         self.components["message_queue_client"] = message_queue_client
 

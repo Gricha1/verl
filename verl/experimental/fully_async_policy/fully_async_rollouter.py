@@ -26,8 +26,10 @@ import torch
 from verl.experimental.fully_async_policy.detach_utils import (
     RolloutSample,
     ValidateMetrics,
+    is_generation_cancelled,
     prepare_single_generation_data,
     safe_create_task,
+    split_batch_into_rollout_samples,
 )
 from verl.experimental.fully_async_policy.message_queue import MessageQueueClient
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
@@ -65,7 +67,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
         assert not self.hybrid_engine
         assert self.config.data.train_batch_size == 0, "train_batch_size must be zero"
-        assert self.config.data.gen_batch_size == 1, "gen_batch_size must be one"
+        assert self.config.data.gen_batch_size >= 1, "gen_batch_size must be >= 1"
         assert self.config.async_training.staleness_threshold >= 0, "staleness_threshold must larger than 0"
         assert self.config.async_training.trigger_parameter_sync_step >= 1, (
             "trigger_parameter_sync_step must larger or equal than 1"
@@ -129,10 +131,18 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
-        self.total_rollout_steps = len(self.train_dataloader) * self.config.trainer.total_epochs
+        gen_batch_size = self.config.data.gen_batch_size
+        default_total_batches = len(self.train_dataloader) * self.config.trainer.total_epochs
         if self.config.rollout.total_rollout_steps is not None:
-            self.total_rollout_steps = min(self.config.rollout.total_rollout_steps, self.total_rollout_steps)
-        print(f"[FullyAsyncRollouter] Total rollout steps: {self.total_rollout_steps}")
+            prompt_cap = int(self.config.rollout.total_rollout_steps)
+            batch_cap = (prompt_cap + gen_batch_size - 1) // gen_batch_size
+            self.total_rollout_steps = min(batch_cap, default_total_batches)
+        else:
+            self.total_rollout_steps = default_total_batches
+        print(
+            f"[FullyAsyncRollouter] Total rollout batches: {self.total_rollout_steps} "
+            f"(gen_batch_size={gen_batch_size})"
+        )
         self.total_train_steps = None
 
         # Rollouter parameter configuration
@@ -197,11 +207,20 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
     async def set_max_required_samples(self):
         async with self.lock:
-            self.max_required_samples = int(
-                self.required_samples
-                * (self.staleness_threshold + 1)
-                * self.config.async_training.trigger_parameter_sync_step
-            )
+            use_replay_buffer = self.config.async_training.get("use_replay_buffer", False)
+            if use_replay_buffer:
+                self.max_required_samples = int(
+                    self.config.async_training.get(
+                        "replay_buffer_max_size",
+                        self.required_samples * (self.staleness_threshold + 1) * 4,
+                    )
+                )
+            else:
+                self.max_required_samples = int(
+                    self.required_samples
+                    * (self.staleness_threshold + 1)
+                    * self.config.async_training.trigger_parameter_sync_step
+                )
             self.total_train_steps = int(
                 self.total_rollout_steps
                 / (self.required_samples * self.config.async_training.trigger_parameter_sync_step)
@@ -483,7 +502,6 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # Get sample from appropriate queue and immediately mark task as done
             rollout_sample = await self.pending_queue.get()
             self.pending_queue.task_done()
-            self.staleness_samples += 1
 
             if rollout_sample is None:
                 print(
@@ -498,6 +516,10 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                             for task in done_tasks:
                                 await task
                 break
+
+            rollout_n = self.config.actor_rollout_ref.rollout.n
+            num_prompts = len(rollout_sample.full_batch) // rollout_n
+            self.staleness_samples += num_prompts
 
             # Check whether the number of concurrent tasks exceeds the limit
             while len(self.active_tasks) >= self.max_concurrent_samples:
@@ -516,29 +538,60 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 while self.paused:
                     await self.condition.wait()
                 task = safe_create_task(
-                    self._process_single_sample_streaming(rollout_sample),
+                    self._process_rollout_batch(rollout_sample),
                     name=rollout_sample.sample_id,
                     task_set=self.active_tasks,
                 )
 
-    async def _process_single_sample_streaming(self, rollout_sample: RolloutSample):
-        """Process a single sample streamingly"""
-        # Calling asynchronous generation methods
-        ret = await self.async_rollout_manager.generate_sequences_single(rollout_sample.full_batch)
-        rollout_sample.full_batch = ret
-        rollout_sample.full_batch.non_tensor_batch["uid"] = np.array(
-            [f"uid_{rollout_sample.sample_id}"] * len(rollout_sample.full_batch), dtype=object
-        )
-        rollout_sample.rollout_status = await self.get_statistics()
+    async def _process_rollout_batch(self, rollout_sample: RolloutSample):
+        """Generate a dataloader batch and put per-prompt samples into the queue/buffer."""
+        rollout_n = self.config.actor_rollout_ref.rollout.n
+        num_prompts = len(rollout_sample.full_batch) // rollout_n
+        try:
+            ret = await self.async_rollout_manager.generate_sequences(rollout_sample.full_batch)
+        except Exception as e:
+            if is_generation_cancelled(e):
+                print(
+                    f"[FullyAsyncRollouter] Generation cancelled for {rollout_sample.sample_id}, "
+                    f"re-queueing {num_prompts} prompts after param sync"
+                )
+                async with self.lock:
+                    self.staleness_samples = max(0, self.staleness_samples - num_prompts)
+                await self.pending_queue.put(rollout_sample)
+                return
+            raise
 
-        success = await self.message_queue_client.put_sample(
-            sample=ray.cloudpickle.dumps(rollout_sample),
+        required_batch_keys = ("prompts", "responses", "input_ids", "attention_mask")
+        missing_keys = [k for k in required_batch_keys if k not in ret.batch.keys()]
+        if missing_keys:
+            raise ValueError(
+                f"[FullyAsyncRollouter] Incomplete generation for {rollout_sample.sample_id}, "
+                f"missing batch keys: {missing_keys}"
+            )
+
+        rollout_status = await self.get_statistics()
+
+        rollout_samples = split_batch_into_rollout_samples(
+            ret, rollout_sample, rollout_n, rollout_status
         )
-        if success:
-            self.total_generated_samples += 1
+        pickled_samples = [ray.cloudpickle.dumps(rs) for rs in rollout_samples]
+
+        if hasattr(self.message_queue_client, "put_samples"):
+            put_results = await self.message_queue_client.put_samples(pickled_samples)
         else:
-            self.dropped_stale_samples += 1
-        self.processed_sample_count += 1
+            put_results = []
+            for sample in pickled_samples:
+                put_results.append(await self.message_queue_client.put_sample(sample=sample))
+
+        num_success = sum(put_results)
+        num_dropped = len(put_results) - num_success
+        self.total_generated_samples += num_success
+        self.dropped_stale_samples += num_dropped
+        self.processed_sample_count += len(rollout_samples)
+
+    async def _process_single_sample_streaming(self, rollout_sample: RolloutSample):
+        """Deprecated alias kept for compatibility."""
+        await self._process_rollout_batch(rollout_sample)
 
     async def _streaming_generation_main(self):
         """The main entry method for stream processing"""

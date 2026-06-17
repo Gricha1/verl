@@ -9,6 +9,13 @@ defaults:
 trainer:
   use_legacy_worker_impl: disable
 
+  # Log GPU util to Comet (sampled during rollout, not single nvidia-smi tick).
+  log_host_metrics: false
+  # Poll nvidia-smi every N seconds while generate_async runs.
+  host_metrics_interval_sec: 2.0
+  # Quick multi-sample at end of step (train phase snapshot).
+  host_metrics_end_step_samples: 5
+
 # config for the rollout (only for resource isolation)
 rollout:
   # Number of nodes used in the rollout

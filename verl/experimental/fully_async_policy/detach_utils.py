@@ -23,6 +23,61 @@ import torch
 from verl import DataProto
 from verl.trainer.ppo.ray_trainer import compute_response_mask
 
+_DEFAULT_AGENT_METRIC = {
+    "generate_sequences": 0.0,
+    "tool_calls": 0.0,
+    "num_preempted": 0,
+    "compute_score": 0.0,
+}
+
+# Per-gen-batch meta_info keys that must not survive into per-prompt buffer samples.
+_PER_PROMPT_META_STRIP_KEYS = frozenset(
+    {
+        "timing",
+        "reward_extra_keys",
+        "global_token_num",
+        "temperature",
+        "validate",
+    }
+)
+
+
+def _strip_per_prompt_meta_info(meta_info: dict) -> dict:
+    return {k: v for k, v in meta_info.items() if k not in _PER_PROMPT_META_STRIP_KEYS}
+
+
+def _normalize_agent_metrics(metrics: list | None, batch_size: int) -> list[dict[str, float]]:
+    if batch_size <= 0:
+        return []
+    if not metrics:
+        return [dict(_DEFAULT_AGENT_METRIC) for _ in range(batch_size)]
+
+    normalized = []
+    for item in metrics[:batch_size]:
+        if isinstance(item, dict):
+            normalized.append({**_DEFAULT_AGENT_METRIC, **item})
+        else:
+            normalized.append(dict(_DEFAULT_AGENT_METRIC))
+    while len(normalized) < batch_size:
+        normalized.append(dict(_DEFAULT_AGENT_METRIC))
+    return normalized
+
+
+def _ensure_rollout_batch_fields(batch: DataProto, global_step_default: int = 0) -> DataProto:
+    """Fill fields that downstream assemble/trainer code expects."""
+    batch_len = len(batch)
+    for key, default in (
+        ("min_global_steps", global_step_default),
+        ("max_global_steps", global_step_default),
+    ):
+        if key not in batch.non_tensor_batch:
+            batch.non_tensor_batch[key] = np.full(batch_len, default, dtype=object)
+
+    metrics = batch.meta_info.get("metrics")
+    batch.meta_info = _strip_per_prompt_meta_info(batch.meta_info)
+    batch.meta_info["metrics"] = _normalize_agent_metrics(metrics, batch_len)
+    return batch
+
 
 @dataclass
 class RolloutSample:
@@ -80,13 +135,68 @@ def prepare_single_generation_data(batch_dict, config) -> DataProto:
     return full_batch
 
 
+def split_batch_into_rollout_samples(
+    generated_batch: DataProto,
+    base_sample: RolloutSample,
+    rollout_n: int,
+    rollout_status: dict[str, Any],
+) -> list[RolloutSample]:
+    """Split a generated batch (N prompts x rollout_n trajectories) into per-prompt RolloutSamples."""
+    num_prompts = len(generated_batch) // rollout_n
+    if num_prompts * rollout_n != len(generated_batch):
+        raise ValueError(
+            f"Batch size {len(generated_batch)} is not divisible by rollout.n={rollout_n}"
+        )
+
+    if num_prompts == 1:
+        generated_batch.non_tensor_batch["uid"] = np.array(
+            [f"uid_{base_sample.sample_id}"] * len(generated_batch), dtype=object
+        )
+        _ensure_rollout_batch_fields(generated_batch)
+        return [
+            RolloutSample(
+                full_batch=generated_batch,
+                sample_id=base_sample.sample_id,
+                epoch=base_sample.epoch,
+                rollout_status=rollout_status,
+            )
+        ]
+
+    all_metrics = generated_batch.meta_info.get("metrics")
+    chunks = generated_batch.chunk(num_prompts)
+    samples = []
+    for i, chunk in enumerate(chunks):
+        chunk_meta = _strip_per_prompt_meta_info(dict(chunk.meta_info))
+        if all_metrics is not None:
+            start = i * rollout_n
+            end = start + rollout_n
+            chunk_meta["metrics"] = all_metrics[start:end]
+        chunk.meta_info = chunk_meta
+        chunk.non_tensor_batch["uid"] = np.array(
+            [f"uid_{base_sample.sample_id}_{i}"] * len(chunk), dtype=object
+        )
+        _ensure_rollout_batch_fields(chunk)
+        samples.append(
+            RolloutSample(
+                full_batch=chunk,
+                sample_id=f"{base_sample.sample_id}_{i}",
+                epoch=base_sample.epoch,
+                rollout_status=rollout_status,
+            )
+        )
+    return samples
+
+
 def addition_process(output: DataProto):
     """collect metirics"""
-    metrics = output.meta_info.pop("metrics")  # List[Dict[str, str]]
-    processing_times_list = [item["generate_sequences"] for item in metrics]
-    tool_calls_times_list = [item["tool_calls"] for item in metrics]
-    output.non_tensor_batch["processing_times"] = processing_times_list
-    output.non_tensor_batch["tool_calls_times"] = tool_calls_times_list
+    metrics = output.meta_info.pop("metrics", None)
+    metrics = _normalize_agent_metrics(metrics, len(output))
+    processing_times_list = [item.get("generate_sequences", 0.0) for item in metrics]
+    tool_calls_times_list = [item.get("tool_calls", 0.0) for item in metrics]
+    output.non_tensor_batch["processing_times"] = np.array(processing_times_list, dtype=np.float64)
+    output.non_tensor_batch["tool_calls_times"] = np.array(tool_calls_times_list, dtype=np.float64)
+    # Drop per-gen-batch meta_info (e.g. timing) so DataProto.concat won't conflict.
+    output.meta_info.clear()
     return output
 
 
@@ -157,17 +267,21 @@ def assemble_batch_from_rollout_samples(
         }
     processing_time_stats = {f"fully_async/{key}": value for key, value in processing_time_stats.items()}
 
-    param_version_start = final_batch.non_tensor_batch["min_global_steps"]
-    param_version_end = final_batch.non_tensor_batch["max_global_steps"]
+    param_version_start = final_batch.non_tensor_batch.get(
+        "min_global_steps", np.zeros(len(final_batch), dtype=object)
+    )
+    param_version_end = final_batch.non_tensor_batch.get(
+        "max_global_steps", np.zeros(len(final_batch), dtype=object)
+    )
     param_version_diff = [abs(a - b) for a, b in zip(param_version_end, param_version_start, strict=False)]
     num_diff0 = param_version_diff.count(0)
     partial_stats = {
         "fully_async/partial/total_partial_num": len(param_version_diff) - num_diff0,
-        "fully_async/partial/partial_ratio": (len(param_version_diff) - num_diff0) / len(param_version_diff),
-        "fully_async/partial/max_partial_span": max(param_version_diff),
+        "fully_async/partial/partial_ratio": (len(param_version_diff) - num_diff0) / max(len(param_version_diff), 1),
+        "fully_async/partial/max_partial_span": max(param_version_diff) if param_version_diff else 0,
     }
     # add meta_info
-    trajectory_param_versions = final_batch.non_tensor_batch["max_global_steps"]
+    trajectory_param_versions = param_version_end
 
     final_batch.meta_info.update(
         {
@@ -354,6 +468,25 @@ class MetricsAggregator:
         }
 
 
+def is_generation_cancelled(exc: BaseException) -> bool:
+    """Return True if the exception is from abort_all_requests during param sync."""
+    if isinstance(exc, asyncio.CancelledError):
+        return True
+    cause = exc.__cause__
+    if cause is not None and is_generation_cancelled(cause):
+        return True
+    try:
+        from ray.exceptions import RayTaskError, TaskCancelledError
+
+        if isinstance(exc, TaskCancelledError):
+            return True
+        if isinstance(exc, RayTaskError) and exc.cause is not None and is_generation_cancelled(exc.cause):
+            return True
+    except ImportError:
+        pass
+    return type(exc).__name__ in ("CancelledError", "TaskCancelledError")
+
+
 def task_exception_handler(task: asyncio.Task):
     """Handle task exceptions and log them"""
     try:
@@ -361,6 +494,9 @@ def task_exception_handler(task: asyncio.Task):
     except asyncio.CancelledError:
         pass  # Task was cancelled, this is expected
     except Exception as e:
+        if is_generation_cancelled(e):
+            print(f"Task {task.get_name()} cancelled during param sync (expected)")
+            return
         print(f"Task {task.get_name()} failed with exception: {e}")
         raise e
 

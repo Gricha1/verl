@@ -222,8 +222,21 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         gen_batch_output = gen_batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
 
         # async generation
+        log_host = self.config.trainer.get("log_host_metrics", False)
+        gpu_sampler = None
+        if log_host:
+            from verl.utils.host_metrics import GpuUtilSampler
+
+            interval = float(self.config.trainer.get("host_metrics_interval_sec", 2.0))
+            gpu_sampler = GpuUtilSampler(metric_prefix="host/rollout", interval_sec=interval)
+            gpu_sampler.start()
+        from verl.utils.gpu_phase import set_gpu_phase
+
+        set_gpu_phase("rollout")
         with marked_timer("generate_async", timing_raw, color="purple"):
             gen_batch_output = await self.async_rollout_manager.generate_sequences(gen_batch_output)
+        if gpu_sampler is not None:
+            metrics.update(gpu_sampler.stop())
 
         # repeat to align with repeated responses in rollout
         batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
@@ -337,8 +350,13 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._fit_prepare_step()
         self._fit_start_profile()
 
+        from verl.utils.gpu_phase import set_gpu_phase
+
         with marked_timer("step", self.timing_raw):
             batch, batch_data_future = await self._fit_generate(batch_data_future, continuous_iterator)
+
+            train_phase = "both" if batch_data_future is not None else "train"
+            set_gpu_phase(train_phase)
 
             # await asyncio.sleep(0) ensures:
             # Asynchronous tasks can start executing immediately
@@ -382,6 +400,9 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         metrics = self.metrics
         timing_raw = self.timing_raw
 
+        from verl.utils.gpu_phase import set_gpu_phase
+
+        set_gpu_phase("rollout")
         with marked_timer("gen", timing_raw, color="red"):
             _metrics, _timing_raw, epoch, batch, future_reward = await batch_data_future
             batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature

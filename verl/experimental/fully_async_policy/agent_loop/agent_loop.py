@@ -164,6 +164,29 @@ class FullyAsyncAgentLoopManager(AgentLoopManager):
             raise NotImplementedError("Distillation is not implemented in FullyAsyncAgentLoopManager yet.")
 
     @auto_await
+    async def generate_sequences(self, prompts: DataProto) -> DataProto:
+        """Like AgentLoopManager.generate_sequences but keep per-sample metrics for rollout buffer."""
+        if self.stream_teacher_with_rollout:
+            await self.teacher_model_manager.wake_up()
+        chunkes = prompts.chunk(len(self.agent_loop_workers))
+        outputs = await asyncio.gather(
+            *[
+                worker.generate_sequences.remote(chunk)
+                for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
+            ]
+        )
+        if self.stream_teacher_with_rollout:
+            await self.teacher_model_manager.sleep()
+        output = DataProto.concat(outputs)
+
+        metrics = [output.meta_info.pop("metrics", []) for output in outputs]
+        flat_metrics = [metric for chunk in metrics for metric in chunk]
+        timing = self._performance_metrics(metrics, output) if flat_metrics else {}
+
+        output.meta_info = {"timing": timing, "metrics": flat_metrics, **outputs[0].meta_info}
+        return output
+
+    @auto_await
     async def generate_sequences_single(self, prompts: DataProto) -> DataProto:
         """Split input batch and dispatch to agent loop workers.
 

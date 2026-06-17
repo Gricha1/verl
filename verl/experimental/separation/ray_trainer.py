@@ -710,6 +710,18 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
         # compute variance proxy metrics
         gradient_norm = metrics.get("actor/grad_norm", None)
         metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
+        if self.config.trainer.get("log_host_metrics", False):
+            from verl.utils.host_metrics import collect_host_metrics_sampled
+
+            interval = float(self.config.trainer.get("host_metrics_interval_sec", 2.0))
+            end_samples = int(self.config.trainer.get("host_metrics_end_step_samples", 5))
+            metrics.update(
+                collect_host_metrics_sampled(
+                    metric_prefix="host/end_step",
+                    interval_sec=interval,
+                    num_samples=end_samples,
+                )
+            )
 
     def _fit_torch_memory(self):
         if (

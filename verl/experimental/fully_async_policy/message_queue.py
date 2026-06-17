@@ -82,6 +82,27 @@ class MessageQueue:
                 return False
             return True
 
+    async def put_samples(self, samples: list[Any]) -> list[bool]:
+        """Put multiple samples in one lock acquisition."""
+        if not samples:
+            return []
+
+        results = []
+        async with self._lock:
+            for sample in samples:
+                is_drop = False
+                if len(self.queue) >= self.max_queue_size:
+                    self.queue.popleft()
+                    self.dropped_samples += 1
+                    is_drop = True
+                self.queue.append(sample)
+                self.total_produced += 1
+                results.append(not is_drop)
+            self._consumer_condition.notify_all()
+            if self.total_produced % 100 < len(samples):
+                print(f"MessageQueue stats: produced={self.total_produced}, queue_size={len(self.queue)}")
+        return results
+
     async def get_sample(self) -> Any | None:
         """
         Get a single sample from the queue, wait until one is available
@@ -186,6 +207,10 @@ class MessageQueueClient:
     async def put_sample(self, sample: Any) -> bool:
         """Put batch into queue (async)"""
         future = self.queue_actor.put_sample.remote(sample)
+        return await asyncio.wrap_future(future.future())
+
+    async def put_samples(self, samples: list[Any]) -> list[bool]:
+        future = self.queue_actor.put_samples.remote(samples)
         return await asyncio.wrap_future(future.future())
 
     async def put_validate(self, data: Any) -> bool:

@@ -51,6 +51,7 @@ class Tracking:
         "tensorboard",
         "console",
         "clearml",
+        "comet",
         "trackio",
         "file",
     ]
@@ -175,6 +176,9 @@ class Tracking:
         if "clearml" in default_backend:
             self.logger["clearml"] = ClearMLLogger(project_name, experiment_name, config)
 
+        if "comet" in default_backend:
+            self.logger["comet"] = CometLogger(project_name, experiment_name, config)
+
         if "file" in default_backend:
             self.logger["file"] = FileLogger(project_name, experiment_name)
 
@@ -184,6 +188,8 @@ class Tracking:
                 logger_instance.log(data=data, step=step)
 
     def __del__(self):
+        if not hasattr(self, "logger"):
+            return
         if "wandb" in self.logger:
             self.logger["wandb"].finish(exit_code=0)
         if "swanlab" in self.logger:
@@ -194,10 +200,40 @@ class Tracking:
             self.logger["tensorboard"].finish()
         if "clearml" in self.logger:
             self.logger["clearml"].finish()
+        if "comet" in self.logger:
+            self.logger["comet"].finish()
         if "trackio" in self.logger:
             self.logger["trackio"].finish()
         if "file" in self.logger:
             self.logger["file"].finish()
+
+
+class CometLogger:
+    def __init__(self, project_name: str, experiment_name: str, config):
+        import os
+
+        import comet_ml
+
+        workspace = os.environ.get("COMET_WORKSPACE")
+        self.experiment = comet_ml.Experiment(
+            project_name=project_name,
+            workspace=workspace,
+            auto_metric_logging=False,
+            auto_param_logging=False,
+        )
+        self.experiment.set_name(experiment_name)
+        if config is not None:
+            self.experiment.log_parameters(_compute_mlflow_params_from_objects(config))
+
+    def log(self, data, step):
+        import numpy as np
+
+        for key, value in data.items():
+            if isinstance(value, int | float | np.floating | np.integer):
+                self.experiment.log_metric(key, value, step=step)
+
+    def finish(self):
+        self.experiment.end()
 
 
 class ClearMLLogger:
