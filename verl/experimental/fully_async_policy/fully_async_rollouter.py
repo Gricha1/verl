@@ -23,6 +23,7 @@ import numpy as np
 import ray
 import torch
 
+from verl.experimental.dataset.length_bucket_sampler import LengthBucketSampler
 from verl.experimental.fully_async_policy.detach_utils import (
     RolloutSample,
     ValidateMetrics,
@@ -37,6 +38,7 @@ from verl.single_controller.ray import RayWorkerGroup
 from verl.trainer.ppo.ray_trainer import ResourcePoolManager
 from verl.trainer.ppo.utils import Role, WorkerType
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
+from verl.utils.length_bucket.task_id import assign_task_ids_to_batch_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tracking import ValidationGenerationsLogger
 
@@ -189,6 +191,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         # cpu case use cpu_cores; io case use cpu_cores*2
         self.validate_executor = ThreadPoolExecutor(max_workers=cpu_cores)
         self.validate_task = None
+        self._length_bucket_gen_metrics: dict[str, float] = {}
 
     def _init_async_objects(self):
         # Initialize asyncio synchronization primitives.
@@ -308,6 +311,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             timing_raw=timing_raw,
             metrics=val_metrics,
             val_generations=self._captured_val_generations,
+            val_figures=getattr(self, "_val_prompt_response_figures", None),
         )
 
     async def save_checkpoint(self, local_global_step_folder: str):
@@ -325,6 +329,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             dataloader_state_dict = self.train_dataloader.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
         print(f"[FullyAsyncRollouter] Saved dataloader checkpoint to {dataloader_local_path}")
+
+        sampler = self.train_dataloader.sampler
+        if isinstance(sampler, LengthBucketSampler):
+            stats_path = os.path.join(local_global_step_folder, "task_response_length_stats.json")
+            sampler.save_stats(stats_path)
+            print(f"[FullyAsyncRollouter] Saved length bucket stats to {stats_path}")
 
     def load_checkpoint(self):
         """Load checkpoint including dataloader state based on resume mode"""
@@ -383,6 +393,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 f"[FullyAsyncRollouter] Warning: No dataloader state found at {dataloader_local_path}, "
                 f"will start from scratch"
             )
+
+        sampler = self.train_dataloader.sampler
+        if isinstance(sampler, LengthBucketSampler):
+            stats_path = os.path.join(global_step_folder, "task_response_length_stats.json")
+            sampler.load_stats(stats_path)
+            print(f"[FullyAsyncRollouter] Loaded length bucket stats from {stats_path}")
 
     def _validate_config(self):
         # Validate asynchronous training configuration
@@ -444,7 +460,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         continuous_iterator = self._create_continuous_iterator()
 
         for epoch, batch_dict in continuous_iterator:
-            # Similar to _prepare_generate_batch: Separate data
+            sampler = self.train_dataloader.sampler
+            if isinstance(sampler, LengthBucketSampler):
+                sampler.set_epoch(epoch)
+            batch_dict = assign_task_ids_to_batch_dict(batch_dict)
+            if isinstance(sampler, LengthBucketSampler):
+                batch_dict = sampler.attach_expected_lens_to_batch_dict(batch_dict)
             full_batch = prepare_single_generation_data(batch_dict, self.config)
 
             sample_id = f"sample_{epoch}_{self.global_steps}"
@@ -568,6 +589,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 f"[FullyAsyncRollouter] Incomplete generation for {rollout_sample.sample_id}, "
                 f"missing batch keys: {missing_keys}"
             )
+
+        sampler = self.train_dataloader.sampler
+        if isinstance(sampler, LengthBucketSampler):
+            gen_metrics = sampler.update_from_generated_batch(ret, step=self.global_steps)
+            self._length_bucket_gen_metrics = gen_metrics
+            ret.meta_info.update(gen_metrics)
 
         rollout_status = await self.get_statistics()
 
@@ -760,5 +787,9 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "static/max_queue_size": self.max_queue_size,
             "static/max_concurrent_samples": self.max_concurrent_samples,
         }
+        stats.update(self._length_bucket_gen_metrics)
+        sampler = self.train_dataloader.sampler
+        if isinstance(sampler, LengthBucketSampler):
+            stats.update(sampler.get_tracker_metrics())
 
         return stats

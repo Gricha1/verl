@@ -116,6 +116,24 @@ sampler:
   # the name of the curriculum class like `MySampler`
   class_name: null
 
+# Length-aware bucketing by expected response length (per-task EMA).
+length_bucket_sampler:
+  enabled: false
+  num_buckets: 8
+  ema_alpha: 0.1
+  min_count_for_bucket: 1
+  random_fraction: 0.1
+  shuffle_within_bucket: true
+  shuffle_buckets: true
+  cold_start_strategy: prompt_len
+  bucket_by: hybrid
+  prompt_len_weight: 0.25
+  persist_stats: true
+  stats_path: null
+  rollout_n: 5
+  batch_size: null
+  default_len: null
+
 # Data generation configuration for augmenting the dataset.
 datagen:
 

@@ -43,7 +43,9 @@ from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
+    build_prompt_response_length_scatter_figure,
     compute_data_metrics,
+    compute_prompt_response_length_correlation,
     compute_throughout_metrics,
     compute_timing_metrics,
     compute_variance_proxy_metrics,
@@ -486,7 +488,18 @@ class RayPPOTrainer:
         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
 
     def _get_gen_batch(self, batch: DataProto) -> DataProto:
-        reward_keys = set({"data_source", "reward_model", "extra_info", "uid"}) & batch.non_tensor_batch.keys()
+        reward_keys = set(
+            {
+                "data_source",
+                "reward_model",
+                "extra_info",
+                "uid",
+                "task_id",
+                "expected_response_len",
+                "prompt_token_len",
+                "index",
+            }
+        ) & batch.non_tensor_batch.keys()
 
         # pop those keys for generation
         batch_keys_to_pop = []
@@ -531,6 +544,10 @@ class RayPPOTrainer:
         sample_scores = []
         sample_turns = []
         sample_uids = []
+
+        val_prompt_lengths: list[torch.Tensor] = []
+        val_response_lengths: list[torch.Tensor] = []
+        val_uids_all: list[np.ndarray] = []
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -588,6 +605,12 @@ class RayPPOTrainer:
 
             test_batch = test_batch.union(test_output_gen_batch)
             test_batch.meta_info["validate"] = True
+            if "response_mask" not in test_batch.batch:
+                test_batch.batch["response_mask"] = compute_response_mask(test_batch)
+            resp_width = test_batch.batch["responses"].shape[-1]
+            val_prompt_lengths.append(test_batch.batch["attention_mask"][:, :-resp_width].sum(-1).detach().cpu())
+            val_response_lengths.append(test_batch.batch["response_mask"].sum(-1).detach().cpu())
+            val_uids_all.append(np.asarray(test_batch.non_tensor_batch["uid"], dtype=object))
 
             # Store original inputs
             input_ids = test_batch.batch["prompts"]
@@ -617,6 +640,31 @@ class RayPPOTrainer:
 
             data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
 
+        val_figures = None
+        val_length_metrics: dict[str, float] = {}
+        if val_prompt_lengths:
+            prompt_all = torch.cat(val_prompt_lengths)
+            response_all = torch.cat(val_response_lengths)
+            uids_all = np.concatenate(val_uids_all)
+            val_length_metrics = compute_prompt_response_length_correlation(
+                prompt_all, response_all, uids=uids_all, metric_prefix="val"
+            )
+            fig = build_prompt_response_length_scatter_figure(
+                prompt_all,
+                response_all,
+                uids=uids_all,
+                title="Validation: prompt vs response length",
+            )
+            if fig is not None:
+                val_figures = {"val/prompt_response_len_scatter": fig}
+        self._val_prompt_response_figures = val_figures
+
+        log_step = getattr(self, "current_param_version", None)
+        if log_step is None:
+            log_step = self.global_steps
+        if val_figures and getattr(self, "logger", None) is not None and not merged:
+            self.logger.log_figure(val_figures, step=log_step)
+
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 
         # dump generations
@@ -641,9 +689,13 @@ class RayPPOTrainer:
                 "sample_uids": sample_uids,
                 "sample_turns": sample_turns,
                 "reward_extra_infos_dict": reward_extra_infos_dict,
+                "val_figures": val_figures,
+                "val_length_metrics": val_length_metrics,
             }
         data_sources = np.concatenate(data_source_lst, axis=0)
-        return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+        metric_dict = self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+        metric_dict.update(val_length_metrics)
+        return metric_dict
 
     def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns):
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
@@ -676,9 +728,23 @@ class RayPPOTrainer:
         if result_a is None and result_b is None:
             return {}
         if result_a is None:
-            result_a = {"data_sources": [], "sample_uids": [], "sample_turns": [], "reward_extra_infos_dict": {}}
+            result_a = {
+                "data_sources": [],
+                "sample_uids": [],
+                "sample_turns": [],
+                "reward_extra_infos_dict": {},
+                "val_figures": None,
+                "val_length_metrics": {},
+            }
         if result_b is None:
-            result_b = {"data_sources": [], "sample_uids": [], "sample_turns": [], "reward_extra_infos_dict": {}}
+            result_b = {
+                "data_sources": [],
+                "sample_uids": [],
+                "sample_turns": [],
+                "reward_extra_infos_dict": {},
+                "val_figures": None,
+                "val_length_metrics": {},
+            }
 
         if not result_a.get("data_sources") and not result_b.get("data_sources"):
             return {}
@@ -694,7 +760,11 @@ class RayPPOTrainer:
             list_b = result_b["reward_extra_infos_dict"].get(key, [])
             reward_extra_infos_dict[key] = list_a + list_b
 
-        return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+        metric_dict = self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+        val_length_metrics = result_b.get("val_length_metrics") or result_a.get("val_length_metrics") or {}
+        metric_dict.update(val_length_metrics)
+        metric_dict["_val_figures"] = result_b.get("val_figures") or result_a.get("val_figures")
+        return metric_dict
 
     def init_workers(self):
         """Initialize distributed training workers using Ray backend.
@@ -1344,6 +1414,9 @@ class RayPPOTrainer:
         next_step_profile = False
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
+            train_sampler = self.train_dataloader.sampler
+            if isinstance(train_sampler, AbstractCurriculumSampler) and hasattr(train_sampler, "set_epoch"):
+                train_sampler.set_epoch(epoch)
             for batch_dict in self.train_dataloader:
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
@@ -1356,6 +1429,12 @@ class RayPPOTrainer:
                         if self.config.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
+                from verl.experimental.dataset.length_bucket_sampler import LengthBucketSampler
+                from verl.utils.length_bucket.task_id import assign_task_ids_to_batch_dict
+
+                batch_dict = assign_task_ids_to_batch_dict(batch_dict)
+                if isinstance(self.train_dataloader.sampler, LengthBucketSampler):
+                    batch_dict = self.train_dataloader.sampler.attach_expected_lens_to_batch_dict(batch_dict)
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
                 batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
 
@@ -1672,7 +1751,9 @@ class RayPPOTrainer:
 
                 # this is experimental and may be changed/removed in the future in favor of a general-purpose one
                 if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
-                    self.train_dataloader.sampler.update(batch=batch)
+                    sampler_out = self.train_dataloader.sampler.update(batch=batch)
+                    if isinstance(sampler_out, dict):
+                        metrics.update(sampler_out)
 
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)

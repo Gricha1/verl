@@ -390,6 +390,12 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
             )
 
     def _fit_get_batch(self, batch_dict: dict) -> DataProto:
+        from verl.experimental.dataset.length_bucket_sampler import LengthBucketSampler
+        from verl.utils.length_bucket.task_id import assign_task_ids_to_batch_dict
+
+        batch_dict = assign_task_ids_to_batch_dict(batch_dict)
+        if isinstance(self.train_dataloader.sampler, LengthBucketSampler):
+            batch_dict = self.train_dataloader.sampler.attach_expected_lens_to_batch_dict(batch_dict)
         batch = DataProto.from_single_dict(batch_dict)
         batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
         # add uid
@@ -735,7 +741,9 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
     def _fit_experimental(self, batch):
         # this is experimental and may be changed/removed in the future in favor of a general-purpose one
         if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
-            self.train_dataloader.sampler.update(batch=batch)
+            sampler_out = self.train_dataloader.sampler.update(batch=batch)
+            if isinstance(sampler_out, dict):
+                self.metrics.update(sampler_out)
 
         # this is experimental and may be changed/removed in the future
         # in favor of a general-purpose data buffer pool

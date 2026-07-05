@@ -187,6 +187,11 @@ class Tracking:
             if backend is None or default_backend in backend:
                 logger_instance.log(data=data, step=step)
 
+    def log_figure(self, data, step, backend=None):
+        for default_backend, logger_instance in self.logger.items():
+            if (backend is None or default_backend in backend) and hasattr(logger_instance, "log_figure"):
+                logger_instance.log_figure(data=data, step=step)
+
     def __del__(self):
         if not hasattr(self, "logger"):
             return
@@ -231,6 +236,12 @@ class CometLogger:
         for key, value in data.items():
             if isinstance(value, int | float | np.floating | np.integer):
                 self.experiment.log_metric(key, value, step=step)
+
+    def log_figure(self, data, step):
+        for key, figure in data.items():
+            if figure is None:
+                continue
+            self.experiment.log_figure(figure=figure, figure_name=key, step=step)
 
     def finish(self):
         self.experiment.end()
@@ -324,6 +335,12 @@ class _TensorboardAdapter:
     def log(self, data, step):
         for key in data:
             self.writer.add_scalar(key, data[key], step)
+
+    def log_figure(self, data, step):
+        for key, figure in data.items():
+            if figure is None:
+                continue
+            self.writer.add_figure(tag=key, figure=figure, global_step=step)
 
     def finish(self):
         self.writer.close()

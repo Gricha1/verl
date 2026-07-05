@@ -644,7 +644,10 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             with marked_timer("timing_s/merge_val", self.timing_raw):
                 new_metrics = self._merge_validation_results(train_val_metrics, val_metrics.metrics)
             if new_metrics:
+                val_figures = new_metrics.pop("_val_figures", None)
                 self.logger.log(data=new_metrics, step=self.current_param_version)
+                if val_figures:
+                    self.logger.log_figure(val_figures, step=self.current_param_version)
                 pprint(
                     f"[FullyAsyncTrainer] parameter version: {self.current_param_version} "
                     f"Validation metrics: {new_metrics}, timing: {self.timing_raw['timing_s/merge_val']}"
@@ -656,6 +659,8 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                     f"[FullyAsyncTrainer] parameter version: {self.current_param_version} "
                     f"Validation metrics: {val_metrics.metrics}"
                 )
+            if val_metrics.val_figures:
+                self.logger.log_figure(val_metrics.val_figures, step=self.current_param_version)
         self.logger.log(data=val_metrics.timing_raw, step=self.current_param_version)
 
         # Merge and log validation generations from rollouter (and trainer if applicable)
@@ -847,5 +852,11 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                 }
             )
             for key, value in batch.meta_info.items():
-                if key.startswith("fully_async") or key.startswith("timing_s") or key.startswith("replay/"):
+                if (
+                    key.startswith("fully_async")
+                    or key.startswith("timing_s")
+                    or key.startswith("replay/")
+                    or key.startswith("rollout/")
+                    or key.startswith("length_bucket/")
+                ):
                     metrics[key] = value

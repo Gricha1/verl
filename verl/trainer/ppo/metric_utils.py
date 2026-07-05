@@ -86,6 +86,318 @@ def _compute_response_info(batch: DataProto) -> dict[str, Any]:
     )
 
 
+def compute_rollout_length_tail_metrics(lengths: torch.Tensor | np.ndarray) -> dict[str, float]:
+    """Proxy long-tail token waste from response length spread in one rollout batch."""
+    if isinstance(lengths, torch.Tensor):
+        lengths = lengths.detach().float().cpu().numpy()
+    else:
+        lengths = np.asarray(lengths, dtype=np.float64)
+
+    batch_size = int(lengths.size)
+    nan_metrics = {
+        "rollout/response_len_mean": float("nan"),
+        "rollout/response_len_max": float("nan"),
+        "rollout/response_len_p95": float("nan"),
+        "rollout/length_capacity_tokens": float("nan"),
+        "rollout/length_generated_ratio": float("nan"),
+        "rollout/length_not_generated_ratio": float("nan"),
+        "rollout/length_tail_waste_ratio": float("nan"),
+        "rollout/length_tail_waste_tokens": float("nan"),
+        "rollout/length_p95_over_mean": float("nan"),
+        "rollout/length_max_over_mean": float("nan"),
+    }
+    if batch_size == 0:
+        return nan_metrics
+
+    sum_len = float(np.sum(lengths))
+    mean_len = sum_len / batch_size
+    max_len = float(np.max(lengths))
+    p95 = float(np.percentile(lengths, 95))
+    capacity_len = max_len * batch_size
+    generated_ratio = sum_len / max(capacity_len, 1.0)
+    not_generated_ratio = 1.0 - generated_ratio
+    mean_denom = max(mean_len, 1e-8)
+
+    return {
+        "rollout/response_len_mean": mean_len,
+        "rollout/response_len_max": max_len,
+        "rollout/response_len_p95": p95,
+        # Barrier model: N trajectories could each reach max_len → capacity = N * max_len.
+        # generated_ratio = sum(lengths) / capacity; not_generated_ratio = 1 - that.
+        "rollout/length_capacity_tokens": capacity_len,
+        "rollout/length_generated_ratio": generated_ratio,
+        "rollout/length_not_generated_ratio": not_generated_ratio,
+        "rollout/length_tail_waste_ratio": not_generated_ratio,
+        "rollout/length_tail_waste_tokens": capacity_len - sum_len,
+        "rollout/length_p95_over_mean": p95 / mean_denom,
+        "rollout/length_max_over_mean": max_len / mean_denom,
+    }
+
+
+def compute_rollout_length_tail_metrics_grouped(
+    lengths: torch.Tensor | np.ndarray,
+    group_ids: Any,
+) -> dict[str, float]:
+    """Waste ratio aggregated per prompt group (e.g. rollout.n trajectories per task)."""
+    if isinstance(lengths, torch.Tensor):
+        lengths = lengths.detach().float().cpu().numpy()
+    else:
+        lengths = np.asarray(lengths, dtype=np.float64)
+    if group_ids is None or lengths.size == 0:
+        return {
+            "rollout/length_tail_waste_ratio_per_prompt": float("nan"),
+            "rollout/length_tail_waste_tokens_per_prompt": float("nan"),
+        }
+
+    groups: dict[str, list[float]] = defaultdict(list)
+    for length, gid in zip(lengths, np.asarray(group_ids, dtype=object).reshape(-1), strict=False):
+        if float(length) > 0:
+            groups[str(gid)].append(float(length))
+
+    if not groups:
+        return {
+            "rollout/length_tail_waste_ratio_per_prompt": float("nan"),
+            "rollout/length_tail_waste_tokens_per_prompt": float("nan"),
+        }
+
+    waste_tokens = 0.0
+    capacity_tokens = 0.0
+    for vals in groups.values():
+        arr = np.asarray(vals, dtype=np.float64)
+        max_len = float(np.max(arr))
+        capacity_tokens += max_len * arr.size
+        waste_tokens += max_len * arr.size - float(np.sum(arr))
+
+    ratio = waste_tokens / max(capacity_tokens, 1.0)
+    return {
+        "rollout/length_tail_waste_ratio_per_prompt": ratio,
+        "rollout/length_tail_waste_tokens_per_prompt": waste_tokens,
+    }
+
+
+def compute_prompt_response_length_correlation(
+    prompt_lengths: torch.Tensor | np.ndarray,
+    response_lengths: torch.Tensor | np.ndarray,
+    uids: Any | None = None,
+    *,
+    metric_prefix: str = "rollout",
+) -> dict[str, float]:
+    """Pearson correlation between prompt length and response length.
+
+    When ``uids`` are provided (e.g. GRPO groups with rollout.n>1), aggregates
+    responses per prompt group and correlates prompt length with the per-group
+    mean response length. Also reports within-group response length spread.
+    """
+    if isinstance(prompt_lengths, torch.Tensor):
+        prompt_lengths = prompt_lengths.detach().float().cpu().numpy()
+    else:
+        prompt_lengths = np.asarray(prompt_lengths, dtype=np.float64)
+    if isinstance(response_lengths, torch.Tensor):
+        response_lengths = response_lengths.detach().float().cpu().numpy()
+    else:
+        response_lengths = np.asarray(response_lengths, dtype=np.float64)
+
+    nan_metrics = {
+        f"{metric_prefix}/prompt_len_mean": float("nan"),
+        f"{metric_prefix}/prompt_len_max": float("nan"),
+        f"{metric_prefix}/prompt_len_min": float("nan"),
+        f"{metric_prefix}/prompt_response_len_pearson": float("nan"),
+        f"{metric_prefix}/group_response_len/mean": float("nan"),
+        f"{metric_prefix}/group_response_len/max": float("nan"),
+        f"{metric_prefix}/group_response_len/min": float("nan"),
+        f"{metric_prefix}/group_response_len/spread_mean": float("nan"),
+        f"{metric_prefix}/group_response_len/spread_max": float("nan"),
+        f"{metric_prefix}/group_count": float("nan"),
+    }
+    if prompt_lengths.size == 0 or response_lengths.size == 0 or prompt_lengths.size != response_lengths.size:
+        return nan_metrics
+
+    valid = response_lengths > 0
+    prompt_lengths = prompt_lengths[valid]
+    response_lengths = response_lengths[valid]
+    if uids is not None:
+        uids = np.asarray(uids, dtype=object)[valid]
+    if prompt_lengths.size < 2:
+        return nan_metrics
+
+    if uids is None:
+        prompt_std = float(np.std(prompt_lengths))
+        response_std = float(np.std(response_lengths))
+        if prompt_std < 1e-8 or response_std < 1e-8:
+            pearson = float("nan")
+        else:
+            pearson = float(np.corrcoef(prompt_lengths, response_lengths)[0, 1])
+        return {
+            f"{metric_prefix}/prompt_len_mean": float(np.mean(prompt_lengths)),
+            f"{metric_prefix}/prompt_len_max": float(np.max(prompt_lengths)),
+            f"{metric_prefix}/prompt_len_min": float(np.min(prompt_lengths)),
+            f"{metric_prefix}/prompt_response_len_pearson": pearson,
+            f"{metric_prefix}/group_response_len/mean": float(np.mean(response_lengths)),
+            f"{metric_prefix}/group_response_len/max": float(np.max(response_lengths)),
+            f"{metric_prefix}/group_response_len/min": float(np.min(response_lengths)),
+            f"{metric_prefix}/group_response_len/spread_mean": 0.0,
+            f"{metric_prefix}/group_response_len/spread_max": 0.0,
+            f"{metric_prefix}/group_count": float(prompt_lengths.size),
+        }
+
+    groups: dict[Any, list[float]] = defaultdict(list)
+    group_prompt: dict[Any, float] = {}
+    for prompt_len, response_len, uid in zip(prompt_lengths, response_lengths, uids, strict=False):
+        groups[uid].append(float(response_len))
+        group_prompt[uid] = float(prompt_len)
+
+    group_prompt_lens: list[float] = []
+    group_resp_means: list[float] = []
+    group_resp_maxs: list[float] = []
+    group_resp_mins: list[float] = []
+    group_resp_spreads: list[float] = []
+    for uid, resps in groups.items():
+        resp_arr = np.asarray(resps, dtype=np.float64)
+        group_prompt_lens.append(group_prompt[uid])
+        group_resp_means.append(float(np.mean(resp_arr)))
+        group_resp_maxs.append(float(np.max(resp_arr)))
+        group_resp_mins.append(float(np.min(resp_arr)))
+        group_resp_spreads.append(float(np.max(resp_arr) - np.min(resp_arr)))
+
+    group_prompt_arr = np.asarray(group_prompt_lens, dtype=np.float64)
+    group_resp_mean_arr = np.asarray(group_resp_means, dtype=np.float64)
+    if group_prompt_arr.size < 2:
+        pearson = float("nan")
+    elif np.std(group_prompt_arr) < 1e-8 or np.std(group_resp_mean_arr) < 1e-8:
+        pearson = float("nan")
+    else:
+        pearson = float(np.corrcoef(group_prompt_arr, group_resp_mean_arr)[0, 1])
+
+    return {
+        f"{metric_prefix}/prompt_len_mean": float(np.mean(group_prompt_arr)),
+        f"{metric_prefix}/prompt_len_max": float(np.max(group_prompt_arr)),
+        f"{metric_prefix}/prompt_len_min": float(np.min(group_prompt_arr)),
+        f"{metric_prefix}/prompt_response_len_pearson": pearson,
+        f"{metric_prefix}/group_response_len/mean": float(np.mean(group_resp_means)),
+        f"{metric_prefix}/group_response_len/max": float(np.mean(group_resp_maxs)),
+        f"{metric_prefix}/group_response_len/min": float(np.mean(group_resp_mins)),
+        f"{metric_prefix}/group_response_len/spread_mean": float(np.mean(group_resp_spreads)),
+        f"{metric_prefix}/group_response_len/spread_max": float(np.max(group_resp_spreads)),
+        f"{metric_prefix}/group_count": float(len(groups)),
+    }
+
+
+def build_prompt_response_length_scatter_figure(
+    prompt_lengths: torch.Tensor | np.ndarray,
+    response_lengths: torch.Tensor | np.ndarray,
+    uids: Any | None = None,
+    *,
+    title: str = "Validation: prompt vs response length",
+) -> Any | None:
+    """Scatter plot of prompt length vs per-group response length (mean with min/max bars)."""
+    if isinstance(prompt_lengths, torch.Tensor):
+        prompt_lengths = prompt_lengths.detach().float().cpu().numpy()
+    else:
+        prompt_lengths = np.asarray(prompt_lengths, dtype=np.float64)
+    if isinstance(response_lengths, torch.Tensor):
+        response_lengths = response_lengths.detach().float().cpu().numpy()
+    else:
+        response_lengths = np.asarray(response_lengths, dtype=np.float64)
+
+    valid = response_lengths > 0
+    prompt_lengths = prompt_lengths[valid]
+    response_lengths = response_lengths[valid]
+    if uids is not None:
+        uids = np.asarray(uids, dtype=object)[valid]
+    if prompt_lengths.size == 0:
+        return None
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    if uids is None:
+        group_prompt = prompt_lengths
+        group_means = response_lengths
+        group_mins = response_lengths
+        group_maxs = response_lengths
+    else:
+        groups: dict[Any, list[float]] = defaultdict(list)
+        group_prompt_map: dict[Any, float] = {}
+        for prompt_len, response_len, uid in zip(prompt_lengths, response_lengths, uids, strict=False):
+            groups[uid].append(float(response_len))
+            group_prompt_map[uid] = float(prompt_len)
+        group_prompt = np.asarray([group_prompt_map[uid] for uid in groups], dtype=np.float64)
+        group_means = np.asarray([np.mean(vals) for vals in groups.values()], dtype=np.float64)
+        group_mins = np.asarray([np.min(vals) for vals in groups.values()], dtype=np.float64)
+        group_maxs = np.asarray([np.max(vals) for vals in groups.values()], dtype=np.float64)
+
+    corr_metrics = compute_prompt_response_length_correlation(
+        prompt_lengths, response_lengths, uids=uids, metric_prefix="tmp"
+    )
+    pearson = corr_metrics.get("tmp/prompt_response_len_pearson", float("nan"))
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    if uids is not None and prompt_lengths.size > group_prompt.size:
+        ax.scatter(
+            prompt_lengths,
+            response_lengths,
+            s=8,
+            alpha=0.15,
+            color="gray",
+            label="trajectories",
+        )
+    yerr = np.vstack([group_means - group_mins, group_maxs - group_means])
+    ax.errorbar(
+        group_prompt,
+        group_means,
+        yerr=yerr,
+        fmt="o",
+        markersize=5,
+        capsize=2,
+        color="tab:blue",
+        ecolor="tab:blue",
+        alpha=0.85,
+        label="per-prompt mean ± min/max",
+    )
+    ax.set_xlabel("Prompt length (tokens)")
+    ax.set_ylabel("Response length (tokens)")
+    ax.set_title(f"{title}\npearson={pearson:.3f}, groups={len(group_prompt)}")
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best")
+    fig.tight_layout()
+    return fig
+
+
+def compute_rollout_time_barrier_metrics(times: torch.Tensor | np.ndarray) -> dict[str, float]:
+    """Proxy wall-clock long-tail waste from per-request rollout finish times."""
+    if isinstance(times, torch.Tensor):
+        times = times.detach().float().cpu().numpy()
+    else:
+        times = np.asarray(times, dtype=np.float64)
+
+    batch_size = int(times.size)
+    nan_metrics = {
+        "rollout/time_barrier_waste_ratio": float("nan"),
+        "rollout/time_barrier_waste_sec": float("nan"),
+        "rollout/time_finish_mean": float("nan"),
+        "rollout/time_finish_max": float("nan"),
+    }
+    if batch_size == 0:
+        return nan_metrics
+
+    sum_time = float(np.sum(times))
+    mean_time = sum_time / batch_size
+    max_time = float(np.max(times))
+    denom = max(max_time, 1e-8)
+
+    return {
+        "rollout/time_barrier_waste_ratio": 1.0 - mean_time / denom,
+        "rollout/time_barrier_waste_sec": max_time * batch_size - sum_time,
+        "rollout/time_finish_mean": mean_time,
+        "rollout/time_finish_max": max_time,
+    }
+
+
 def _compute_response_length_long_tail_metrics(
     response_length: torch.Tensor,
     non_aborted_mask: torch.Tensor,
@@ -304,12 +616,75 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
 
     uids = batch.non_tensor_batch.get("uid")
     metrics.update(
+        compute_prompt_response_length_correlation(
+            prompt_length, response_length, uids=uids, metric_prefix="prompt_response_len"
+        )
+    )
+    metrics.update(
+        compute_prompt_response_length_correlation(
+            prompt_length, response_length, uids=uids, metric_prefix="rollout"
+        )
+    )
+    metrics.update(
         _compute_response_length_long_tail_metrics(
             response_length=response_length,
             non_aborted_mask=non_aborted_mask,
             uids=uids,
         )
     )
+    if non_aborted_mask.any():
+        valid_lengths = response_length[non_aborted_mask]
+        metrics.update(compute_rollout_length_tail_metrics(valid_lengths))
+        group_ids = batch.non_tensor_batch.get("task_id")
+        if group_ids is None:
+            group_ids = uids
+        group_mask = non_aborted_mask.detach().cpu().numpy()
+        metrics.update(
+            compute_rollout_length_tail_metrics_grouped(
+                valid_lengths,
+                np.asarray(group_ids, dtype=object).reshape(-1)[group_mask],
+            )
+        )
+
+    expected_lens = batch.non_tensor_batch.get("expected_response_len")
+    if expected_lens is not None:
+        from verl.utils.length_bucket.metrics import compute_length_bucket_batch_metrics
+
+        length_bucket_metrics = compute_length_bucket_batch_metrics(
+            batch.non_tensor_batch.get("task_id"),
+            expected_lens,
+            response_length.detach().cpu().numpy(),
+        )
+        metrics.update(length_bucket_metrics)
+        if "length_bucket/actual_vs_expected_pearson" in length_bucket_metrics:
+            metrics["rollout/actual_vs_expected_pearson"] = length_bucket_metrics[
+                "length_bucket/actual_vs_expected_pearson"
+            ]
+            metrics["rollout/actual_vs_expected_mae"] = length_bucket_metrics["length_bucket/actual_vs_expected_mae"]
+
+    prompt_lens = batch.non_tensor_batch.get("prompt_token_len")
+    if prompt_lens is not None:
+        pl = np.asarray(prompt_lens, dtype=np.float64).reshape(-1)
+        if pl.size > 0:
+            metrics["length_bucket/prompt_len_batch_mean"] = float(np.mean(pl))
+            metrics["length_bucket/prompt_len_batch_std"] = float(np.std(pl)) if pl.size > 1 else 0.0
+            metrics["length_bucket/prompt_len_batch_min"] = float(np.min(pl))
+            metrics["length_bucket/prompt_len_batch_max"] = float(np.max(pl))
+            metrics["length_bucket/prompt_len_batch_spread"] = float(np.max(pl) - np.min(pl))
+            mean_pl = float(np.mean(pl))
+            metrics["length_bucket/prompt_len_batch_cv"] = (
+                float(np.std(pl) / mean_pl) if mean_pl > 1e-8 else 0.0
+            )
+    elif "task_id" in batch.non_tensor_batch:
+        from verl.utils.length_bucket.metrics import compute_length_bucket_batch_metrics
+
+        metrics.update(
+            compute_length_bucket_batch_metrics(
+                batch.non_tensor_batch["task_id"],
+                None,
+                response_length.detach().cpu().numpy(),
+            )
+        )
 
     # multi-turn conversation
     if "__num_turns__" in batch.non_tensor_batch:

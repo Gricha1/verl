@@ -21,6 +21,12 @@ import numpy as np
 import torch
 
 from verl import DataProto
+from verl.utils.length_bucket.task_id import assign_task_ids_to_batch_dict
+from verl.trainer.ppo.metric_utils import (
+    compute_prompt_response_length_correlation,
+    compute_rollout_length_tail_metrics,
+    compute_rollout_time_barrier_metrics,
+)
 from verl.trainer.ppo.ray_trainer import compute_response_mask
 
 _DEFAULT_AGENT_METRIC = {
@@ -101,6 +107,7 @@ class ValidateMetrics:
     timing_raw: dict[str, Any]
     metrics: Optional[dict[str, Any]] = None
     val_generations: Optional[list[tuple]] = None
+    val_figures: Optional[dict[str, Any]] = None
 
 
 def prepare_single_generation_data(batch_dict, config) -> DataProto:
@@ -111,7 +118,7 @@ def prepare_single_generation_data(batch_dict, config) -> DataProto:
     Returns:
         tuple: (original_batch_dict, gen_data_for_single_sample)
     """
-
+    batch_dict = assign_task_ids_to_batch_dict(batch_dict)
     full_batch = DataProto.from_single_dict(batch_dict)
 
     batch_keys_to_pop = []
@@ -267,6 +274,30 @@ def assemble_batch_from_rollout_samples(
         }
     processing_time_stats = {f"fully_async/{key}": value for key, value in processing_time_stats.items()}
 
+    response_lengths = final_batch.batch["response_mask"].sum(dim=-1).float()
+    resp_width = final_batch.batch["responses"].shape[-1]
+    prompt_lengths = final_batch.batch["attention_mask"][:, :-resp_width].sum(dim=-1).float()
+    rollout_tail_stats = compute_rollout_length_tail_metrics(response_lengths)
+    rollout_tail_stats.update(compute_rollout_time_barrier_metrics(processing_times))
+    rollout_tail_stats.update(
+        compute_prompt_response_length_correlation(
+            prompt_lengths,
+            response_lengths,
+            uids=final_batch.non_tensor_batch.get("uid"),
+            metric_prefix="rollout",
+        )
+    )
+    if "task_id" in final_batch.non_tensor_batch:
+        from verl.utils.length_bucket.metrics import compute_length_bucket_batch_metrics
+
+        rollout_tail_stats.update(
+            compute_length_bucket_batch_metrics(
+                final_batch.non_tensor_batch["task_id"],
+                final_batch.non_tensor_batch.get("expected_response_len"),
+                response_lengths.detach().cpu().numpy(),
+            )
+        )
+
     param_version_start = final_batch.non_tensor_batch.get(
         "min_global_steps", np.zeros(len(final_batch), dtype=object)
     )
@@ -288,6 +319,7 @@ def assemble_batch_from_rollout_samples(
             "param_version_diversity": len(set(trajectory_param_versions)),
             "trajectory_param_versions": trajectory_param_versions,
             **processing_time_stats,
+            **rollout_tail_stats,
             **rollout_status,
             **partial_stats,
             **tool_calls_stats,

@@ -438,6 +438,15 @@ def create_rl_sampler(data_config, dataset):
     # torch.utils.data.RandomSampler could not recover properly
     from torchdata.stateful_dataloader.sampler import RandomSampler
 
+    lb_cfg = data_config.get("length_bucket_sampler")
+    if lb_cfg is not None and lb_cfg.get("enabled", False):
+        from verl.experimental.dataset.length_bucket_sampler import LengthBucketSampler
+
+        assert data_config.get("dataloader_num_workers", 8) == 0, (
+            "length_bucket_sampler requires dataloader_num_workers=0"
+        )
+        return LengthBucketSampler(data_source=dataset, data_config=data_config)
+
     if data_config.sampler is not None and data_config.sampler.get("class_path", None) is not None:
         curriculum_class = load_extern_object(
             data_config.sampler.class_path,
