@@ -54,6 +54,10 @@ def init_megatron_optim_config(
     override_config = optim_config.get("override_optimizer_config", {})
     if override_config:
         for k, v in override_config.items():
+            if isinstance(v, str) and k.endswith("_dtype"):
+                # Hydra/OmegaConf often passes "bfloat16" / "torch.bfloat16"
+                name = v.replace("torch.", "")
+                v = getattr(torch, name)
             optim_args[k] = v
 
     print_rank_0(f"optimizer config after override: {optim_args}")
@@ -84,6 +88,15 @@ def get_megatron_optimizer_param_scheduler(
     lr_warmup_steps = config.lr_warmup_steps
     if config.get("lr_decay_steps", None) is None:
         lr_decay_steps = config.total_training_steps
+    # Fully-async init can reach here before total_training_steps is known (still -1).
+    # Megatron requires lr_decay_steps > 0; use a placeholder so init succeeds.
+    # Constant LR schedule is unaffected; non-constant schedules should set lr_decay_steps explicitly.
+    if lr_decay_steps is None or lr_decay_steps <= 0:
+        print_rank_0(
+            f"Warning: lr_decay_steps={lr_decay_steps} invalid at Megatron LR scheduler init; "
+            "using placeholder 1 (set actor.optim.lr_decay_steps / total_training_steps before init)"
+        )
+        lr_decay_steps = 1
     wsd_decay_steps = None
     if config.get("lr_wsd_decay_steps", None) is not None:
         wsd_decay_steps = config.lr_wsd_decay_steps
@@ -91,6 +104,15 @@ def get_megatron_optimizer_param_scheduler(
         config.get("lr_warmup_steps", None) is None or config.lr_warmup_steps <= 0
     ):
         lr_warmup_steps = int(config.lr_warmup_steps_ratio * lr_decay_steps)
+    if lr_warmup_steps is None or lr_warmup_steps < 0:
+        lr_warmup_steps = 0
+    # Must be strictly less than lr_decay_steps (Megatron assert).
+    if lr_warmup_steps >= lr_decay_steps:
+        lr_warmup_steps = max(0, lr_decay_steps - 1)
+
+    wd_incr_steps = config.total_training_steps
+    if wd_incr_steps is None or wd_incr_steps <= 0:
+        wd_incr_steps = lr_decay_steps
 
     opt_param_scheduler = OptimizerParamScheduler(
         optimizer,
@@ -102,7 +124,7 @@ def get_megatron_optimizer_param_scheduler(
         lr_decay_style=config.lr_decay_style,
         start_wd=config.weight_decay,
         end_wd=config.weight_decay,
-        wd_incr_steps=config.total_training_steps,
+        wd_incr_steps=wd_incr_steps,
         wd_incr_style=config.weight_decay_incr_style,
         use_checkpoint_opt_param_scheduler=config.use_checkpoint_opt_param_scheduler,
         override_opt_param_scheduler=(not config.use_checkpoint_opt_param_scheduler),

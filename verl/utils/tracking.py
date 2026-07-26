@@ -230,6 +230,15 @@ class CometLogger:
         if config is not None:
             self.experiment.log_parameters(_compute_mlflow_params_from_objects(config))
 
+        key_file = os.environ.get("VERL_COMET_EXPERIMENT_KEY_FILE")
+        if key_file:
+            parent = os.path.dirname(key_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(key_file, "w", encoding="utf-8") as f:
+                f.write(self.experiment.get_key())
+                f.flush()
+
     def log(self, data, step):
         import numpy as np
 
