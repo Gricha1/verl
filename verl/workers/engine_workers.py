@@ -387,9 +387,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
         no_lora_adapter = tu.pop(data, key="no_lora_adapter", default=False)
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
+        # Infer path (log_prob/ref) can use a different dynamic-bsz setting than train.
+        infer_use_dynamic_bsz = getattr(
+            self.engine_config, "infer_use_dynamic_bsz", self.engine_config.use_dynamic_bsz
+        )
         default_keys = dict(
             use_remove_padding=self.model_config.get("use_remove_padding", False),
-            use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
+            use_dynamic_bsz=infer_use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.infer_max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.infer_micro_batch_size_per_gpu,
             use_fused_kernels=self.engine_config.use_fused_kernels,
@@ -520,8 +524,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 checkpoint_config=ref_config.checkpoint,
             )
 
-            # assign engine configs
+            # assign engine configs (ref is forward-only / infer)
             ref_training_config.engine_config.use_dynamic_bsz = self.config.ref.use_dynamic_bsz
+            ref_training_config.engine_config.infer_use_dynamic_bsz = self.config.ref.use_dynamic_bsz
             ref_training_config.engine_config.infer_max_token_len_per_gpu = self.config.ref.ppo_max_token_len_per_gpu
             ref_training_config.engine_config.infer_micro_batch_size_per_gpu = (
                 self.config.ref.ppo_micro_batch_size_per_gpu
@@ -548,10 +553,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 checkpoint_config=actor_config.checkpoint,
             )
 
-            assert self.config.actor.use_dynamic_bsz == self.config.rollout.log_prob_use_dynamic_bsz
-
+            # Train and log_prob may disagree on dynamic bsz (e.g. dynamic update, fixed micro log_prob).
             # assign engine configs
             actor_training_config.engine_config.use_dynamic_bsz = self.config.actor.use_dynamic_bsz
+            actor_training_config.engine_config.infer_use_dynamic_bsz = (
+                self.config.rollout.log_prob_use_dynamic_bsz
+            )
             actor_training_config.engine_config.infer_max_token_len_per_gpu = (
                 self.config.rollout.log_prob_max_token_len_per_gpu
             )
@@ -565,11 +572,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             actor_training_config.engine_config.use_remove_padding = model_config.use_remove_padding
 
             if self.config.actor.use_dynamic_bsz:
-                assert self.config.rollout.log_prob_max_token_len_per_gpu is not None
                 assert self.config.actor.ppo_max_token_len_per_gpu is not None
             else:
-                assert self.config.rollout.log_prob_micro_batch_size_per_gpu is not None
                 assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
+            if self.config.rollout.log_prob_use_dynamic_bsz:
+                assert self.config.rollout.log_prob_max_token_len_per_gpu is not None
+            else:
+                assert self.config.rollout.log_prob_micro_batch_size_per_gpu is not None
             if self.distillation_enabled:
                 self.loss_fn = partial(
                     distillation_ppo_loss, config=actor_config, distillation_config=distillation_config

@@ -73,6 +73,7 @@ class EngineConfig(BaseConfig):
         "use_dynamic_bsz",
         "max_token_len_per_gpu",
         "micro_batch_size_per_gpu",
+        "infer_use_dynamic_bsz",
         "infer_max_token_len_per_gpu",
         "infer_micro_batch_size_per_gpu",
         "use_fused_kernels",
@@ -92,12 +93,13 @@ class EngineConfig(BaseConfig):
     strategy: str = None
     # model dtype
     dtype: str = "bfloat16"  # ["bfloat16", "float16"]
-    # whether to use dynamic bsz
+    # whether to use dynamic bsz for training (update_actor)
     use_dynamic_bsz: bool = True
     # for training
     max_token_len_per_gpu: int = None
     micro_batch_size_per_gpu: int = None
-    # for inference
+    # for inference (compute_log_prob / ref); can differ from training
+    infer_use_dynamic_bsz: bool = True
     infer_max_token_len_per_gpu: int = None
     infer_micro_batch_size_per_gpu: int = None
     # whether use fuse lm head kernel

@@ -381,7 +381,10 @@ class MegatronEngine(BaseEngine):
         if self.engine_config.forward_only:
             self.optimizer = None
             self.lr_scheduler = None
-            self.to(device="cpu", model=self._is_offload_param, optimizer=False, grad=False)
+            # Match FSDP2: forward_only (ref) always CPU-offloads params between forwards,
+            # even when yaml param_offload=false (FSDP2 uses CPUOffloadPolicy on forward_only).
+            self._is_offload_param = True
+            self.to(device="cpu", model=True, optimizer=False, grad=False)
             log_gpu_memory_usage("After offload model during init (forward_only)", logger=logger)
             return
 

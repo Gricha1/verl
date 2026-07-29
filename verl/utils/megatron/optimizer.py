@@ -20,6 +20,23 @@ from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 
 from verl.utils.logger import print_rank_0
 
+# Verl-only keys (not part of mcore OptimizerConfig). Popped from override_optimizer_config.
+_VERL_OPTIM_KEYS = frozenset(
+    {
+        "optimizer_impl",
+        "bf16_stochastic_round",
+        "optimizer_class",
+    }
+)
+
+
+def _use_torchao_adam(override_config: dict) -> tuple[bool, bool]:
+    """Return (enabled, bf16_stochastic_round) from verl override keys."""
+    impl = override_config.get("optimizer_impl")
+    enabled = impl in ("torchao.optim", "torchao") or override_config.get("optimizer_class") == "_AdamW"
+    bf16_sr = bool(override_config.get("bf16_stochastic_round", True))
+    return enabled, bf16_sr
+
 
 def init_megatron_optim_config(
     optim_config: dict, use_distributed_optimizer: bool = True, fp16: bool = False
@@ -51,7 +68,15 @@ def init_megatron_optim_config(
                 "params_dtype": torch.bfloat16,
             }
         )
-    override_config = optim_config.get("override_optimizer_config", {})
+    override_raw = optim_config.get("override_optimizer_config", {}) or {}
+    # Plain mutable copy (OmegaConf DictConfig or dict)
+    override_config = {k: v for k, v in override_raw.items()} if override_raw else {}
+    use_torchao, bf16_sr = _use_torchao_adam(override_config)
+
+    # Strip verl-only keys before building mcore OptimizerConfig
+    for k in _VERL_OPTIM_KEYS:
+        override_config.pop(k, None)
+
     if override_config:
         for k, v in override_config.items():
             if isinstance(v, str) and k.endswith("_dtype"):
@@ -60,9 +85,22 @@ def init_megatron_optim_config(
                 v = getattr(torch, name)
             optim_args[k] = v
 
+    # Torchao path still needs precision-aware plumbing (decoupled_grad, no fp32 master).
+    if use_torchao:
+        optim_args.setdefault("use_precision_aware_optimizer", True)
+        optim_args.setdefault("store_param_remainders", False)
+
     print_rank_0(f"optimizer config after override: {optim_args}")
+    if use_torchao:
+        print_rank_0(
+            f"Using torchao _AdamW for Megatron (bf16_stochastic_round={bf16_sr}), "
+            "matching FSDP optimizer numerics"
+        )
 
     config = OptimizerConfig(**optim_args)
+    # Stash verl flags on the config object for get_megatron_optimizer
+    object.__setattr__(config, "_verl_use_torchao_adam", use_torchao)
+    object.__setattr__(config, "_verl_bf16_stochastic_round", bf16_sr)
     return config
 
 
@@ -70,7 +108,21 @@ def get_megatron_optimizer(
     model,
     config: OptimizerConfig,
 ):
-    # Base optimizer.
+    use_torchao = getattr(config, "_verl_use_torchao_adam", False)
+    if use_torchao:
+        from verl.utils.megatron.torchao_adamw_megatron import make_torchao_adamw_class
+
+        adam_cls = make_torchao_adamw_class(
+            bf16_stochastic_round=getattr(config, "_verl_bf16_stochastic_round", True)
+        )
+        # mcore constructs Adam from megatron.core.optimizer.Adam and type-checks
+        # against megatron.core.optimizer.distrib_optimizer.Adam — patch both.
+        import megatron.core.optimizer as mopt
+        import megatron.core.optimizer.distrib_optimizer as dopt
+
+        mopt.Adam = adam_cls
+        dopt.Adam = adam_cls
+
     return get_megatron_optimizer_native(
         config=config,
         model_chunks=model,
